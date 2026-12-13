@@ -133,7 +133,8 @@ public class BluetoothService : IDisposable
                     && gattResult.Services.Count > 0)
                 {
                     var service = gattResult.Services[0];
-                    var chars = await service.GetCharacteristicsAsync();
+                    // Ask specifically for the Battery Level characteristic (0x2A19)
+                    var chars = await service.GetCharacteristicsForUuidAsync(GattServiceUuids.BatteryLevel);
                     if (chars.Status == Windows.Devices.Bluetooth.GenericAttributeProfile.GattCommunicationStatus.Success
                         && chars.Characteristics.Count > 0)
                     {
@@ -149,24 +150,69 @@ public class BluetoothService : IDisposable
                 }
             }
 
-            // Fallback: try reading from device properties (works for Classic + some BLE)
-            var selector = device.DeviceType == "BLE"
-                ? BluetoothLEDevice.GetDeviceSelectorFromPairingState(true)
-                : BluetoothDevice.GetDeviceSelectorFromPairingState(true);
+            // Classic Bluetooth (HFP headsets like Jabra Evolve2): Windows exposes the battery
+            // level the headset reports via HFP as the PnP property DEVPKEY_Bluetooth_Battery
+            // on the device nodes that share the endpoint's ContainerId. This is the same value
+            // shown in Settings > Bluetooth & devices.
+            var batteryLevel = await GetBatteryFromPnpAsync(device.Id);
 
-            var devices = await DeviceInformation.FindAllAsync(
-                device.Id,
-                new[] { "System.Devices.Aep.DeviceAddress", "System.DeviceInterface.Bluetooth.DeviceAddress" });
+            // Legacy fallback (kept for compatibility; rarely populated)
+            if (batteryLevel < 0)
+                batteryLevel = await GetBatteryFromRegistryAsync(device.Address);
 
-            // Try the registry-based approach for battery
-            var batteryLevel = await GetBatteryFromRegistryAsync(device.Address);
             if (batteryLevel >= 0)
             {
                 device.BatteryLevel = batteryLevel;
                 DevicesChanged?.Invoke();
             }
+            else
+            {
+                Log.Info($"No battery level found for {device.Name} ({device.DeviceType})");
+            }
         }
-        catch { }
+        catch (Exception ex)
+        {
+            Log.Info($"Battery read failed for {device.Name}: {ex.GetType().Name}: {ex.Message}");
+        }
+    }
+
+    // DEVPKEY_Bluetooth_Battery = {104EA319-6EE2-4701-BD47-8DDBF425BBE5}, 2 (DEVPROP_TYPE_BYTE)
+    private const string BatteryPropertyKey = "{104EA319-6EE2-4701-BD47-8DDBF425BBE5} 2";
+    private const string AepContainerIdKey = "System.Devices.Aep.ContainerId";
+
+    private static async Task<int> GetBatteryFromPnpAsync(string aepId)
+    {
+        var aep = await DeviceInformation.CreateFromIdAsync(
+            aepId,
+            new[] { AepContainerIdKey },
+            DeviceInformationKind.AssociationEndpoint);
+
+        if (!aep.Properties.TryGetValue(AepContainerIdKey, out var c) || c is not Guid containerId)
+            return -1;
+
+        var aqs = $"System.Devices.ContainerId:=\"{{{containerId}}}\"";
+        var nodes = await DeviceInformation.FindAllAsync(
+            aqs,
+            new[] { BatteryPropertyKey },
+            DeviceInformationKind.Device);
+
+        foreach (var node in nodes)
+        {
+            if (!node.Properties.TryGetValue(BatteryPropertyKey, out var value) || value == null)
+                continue;
+
+            int level = value switch
+            {
+                byte b => b,
+                ushort us => us,
+                uint ui => (int)ui,
+                int i => i,
+                _ => -1,
+            };
+            if (level is >= 0 and <= 100)
+                return level;
+        }
+        return -1;
     }
 
     private static Task<int> GetBatteryFromRegistryAsync(string address)
@@ -304,4 +350,5 @@ public class BluetoothService : IDisposable
 internal static class GattServiceUuids
 {
     public static readonly Guid Battery = new("0000180f-0000-1000-8000-00805f9b34fb");
+    public static readonly Guid BatteryLevel = new("00002a19-0000-1000-8000-00805f9b34fb");
 }
